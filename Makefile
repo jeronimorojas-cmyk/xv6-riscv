@@ -89,6 +89,20 @@ ifneq ($(shell $(CC) -dumpspecs 2>/dev/null | grep -e '[^f]nopie'),)
 CFLAGS += -fno-pie -nopie
 endif
 
+# Si no se define SCHEDULER al compilar, usar RR por defecto
+ifeq ($(origin SCHEDULER),undefined)
+SCHEDULER := RR
+endif
+
+# Validar el valor de SCHEDULER y pasar la bandera al compilador
+ifeq ($(SCHEDULER),RR)
+CFLAGS += -DSCHED_RR
+else ifeq ($(SCHEDULER),MLFQ)
+CFLAGS += -DSCHED_MLFQ
+else
+$(error Valor de SCHEDULER no reconocido: '$(SCHEDULER)'. Use SCHEDULER=RR o SCHEDULER=MLFQ)
+endif
+
 LDFLAGS = -z max-page-size=4096
 
 $K/kernel: $(OBJS) $K/kernel.ld

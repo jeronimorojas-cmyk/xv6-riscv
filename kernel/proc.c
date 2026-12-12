@@ -26,6 +26,169 @@ extern char trampoline[]; // trampoline.S
 // must be acquired before any p->lock.
 struct spinlock wait_lock;
 
+#ifdef SCHED_MLFQ
+// Cola circular FIFO para mantener el orden Round Robin dentro de cada nivel
+struct ready_queue {
+  struct proc *procs[NPROC];
+  int head;
+  int tail;
+  int count;
+};
+
+static struct ready_queue ready_queues[MLFQ_LEVELS];
+static const int queue_quantum[MLFQ_LEVELS] = {
+  MLFQ_Q0_QUANTUM,
+  MLFQ_Q1_QUANTUM,
+  MLFQ_Q2_QUANTUM
+};
+static struct spinlock mlfq_lock;
+static int boost_pending = 0;
+
+// Agrega un proceso listo al final de la cola indicada
+static void
+queue_push_back(int level, struct proc *p)
+{
+  if (p->in_queue)
+    return;
+  struct ready_queue *q = &ready_queues[level];
+  q->procs[q->tail] = p;
+  q->tail = (q->tail + 1) % NPROC;
+  q->count++;
+  p->in_queue = 1;
+}
+
+// Agrega un proceso al frente de su cola cuando es desplazado por mayor prioridad
+static void
+queue_push_front(int level, struct proc *p)
+{
+  if (p->in_queue)
+    return;
+  struct ready_queue *q = &ready_queues[level];
+  q->head = (q->head - 1 + NPROC) % NPROC;
+  q->procs[q->head] = p;
+  q->count++;
+  p->in_queue = 1;
+}
+
+// Extrae y devuelve el primer proceso listo de la cola indicada
+static struct proc *
+queue_pop_front(int level)
+{
+  struct ready_queue *q = &ready_queues[level];
+  if (q->count == 0)
+    return 0;
+  struct proc *p = q->procs[q->head];
+  q->head = (q->head + 1) % NPROC;
+  q->count--;
+  p->in_queue = 0;
+  return p;
+}
+
+// Revisa si hay algun proceso listo en una cola con mayor prioridad que el nivel actual
+static int
+has_higher_priority_ready(int current_level)
+{
+  for (int level = 0; level < current_level; level++) {
+    if (ready_queues[level].count > 0)
+      return 1;
+  }
+  return 0;
+}
+
+// Reconstruye Q0 concatenando Q0, Q1, Q2 y al final el proceso que estaba en ejecucion
+static void
+mlfq_apply_boost(struct proc *running_proc)
+{
+  struct ready_queue *q0 = &ready_queues[0];
+
+  // Reiniciar consumo de los procesos que ya estaban listos en Q0 conservando su orden
+  for (int i = 0; i < q0->count; i++) {
+    int idx = (q0->head + i) % NPROC;
+    q0->procs[idx]->queue_level = 0;
+    q0->procs[idx]->ticks_used = 0;
+  }
+
+  // Mover en orden los procesos listos de Q1 y Q2 hacia el final de Q0
+  for (int level = 1; level < MLFQ_LEVELS; level++) {
+    struct proc *p;
+    while ((p = queue_pop_front(level)) != 0) {
+      p->queue_level = 0;
+      p->ticks_used = 0;
+      queue_push_back(0, p);
+    }
+  }
+
+  // Ubicar al final de Q0 al proceso que estaba ejecutandose
+  if (running_proc != 0) {
+    running_proc->queue_level = 0;
+    running_proc->ticks_used = 0;
+    queue_push_back(0, running_proc);
+  }
+
+  boost_pending = 0;
+}
+
+// Marca que se cumplieron 100 ticks del sistema para ejecutar la recuperacion global
+void
+mlfq_request_boost(void)
+{
+  acquire(&mlfq_lock);
+  boost_pending = 1;
+  release(&mlfq_lock);
+}
+
+// Actualiza el consumo de CPU, descensos, recuperacion global y desalojos en cada tick
+void
+mlfq_timer_tick(void)
+{
+  struct proc *p = myproc();
+
+  // Si la interrupcion ocurrio sin proceso en ejecucion, aplicar recuperacion si esta pendiente
+  if (p == 0) {
+    acquire(&mlfq_lock);
+    if (boost_pending)
+      mlfq_apply_boost(0);
+    release(&mlfq_lock);
+    return;
+  }
+
+  int need_sched = 0;
+
+  acquire(&p->lock);
+  acquire(&mlfq_lock);
+
+  // Contabilizar un tick de consumo unicamente al proceso en ejecucion
+  p->ticks_used++;
+
+  if (boost_pending) {
+    // Si coincide vencimiento de quantum y recuperacion, se aplica la recuperacion sin descender
+    p->state = RUNNABLE;
+    mlfq_apply_boost(p);
+    need_sched = 1;
+  } else if (p->ticks_used >= queue_quantum[p->queue_level]) {
+    // Al agotar el presupuesto del nivel, baja a la siguiente cola (o rota en Q2) con consumo cero
+    if (p->queue_level < MLFQ_LEVELS - 1)
+      p->queue_level++;
+    p->ticks_used = 0;
+    p->state = RUNNABLE;
+    queue_push_back(p->queue_level, p);
+    need_sched = 1;
+  } else if (has_higher_priority_ready(p->queue_level)) {
+    // Desalojo por prioridad superior: conserva nivel y consumo y queda al frente de su cola
+    p->state = RUNNABLE;
+    queue_push_front(p->queue_level, p);
+    need_sched = 1;
+  }
+
+  release(&mlfq_lock);
+
+  if (need_sched)
+    sched();
+
+  release(&p->lock);
+}
+#endif
+
 // Allocate a page for each process's kernel stack.
 // Map it high in memory, followed by an invalid
 // guard page.
@@ -51,10 +214,22 @@ procinit(void)
 
   initlock(&pid_lock, "nextpid");
   initlock(&wait_lock, "wait_lock");
+#ifdef SCHED_MLFQ
+  initlock(&mlfq_lock, "mlfq");
+  for (int i = 0; i < MLFQ_LEVELS; i++) {
+    ready_queues[i].head = 0;
+    ready_queues[i].tail = 0;
+    ready_queues[i].count = 0;
+  }
+  boost_pending = 0;
+#endif
   for (p = proc; p < &proc[NPROC]; p++) {
     initlock(&p->lock, "proc");
     p->state = UNUSED;
     p->kstack = KSTACK((int)(p - proc));
+    p->queue_level = 0;
+    p->ticks_used = 0;
+    p->in_queue = 0;
   }
 }
 
@@ -124,6 +299,13 @@ allocproc(void)
 found:
   p->pid = allocpid();
   p->state = USED;
+#ifdef SCHED_MLFQ
+  acquire(&mlfq_lock);
+  p->queue_level = 0;
+  p->ticks_used = 0;
+  p->in_queue = 0;
+  release(&mlfq_lock);
+#endif
 
   // Allocate a trapframe page.
   if ((p->trapframe = (struct trapframe *)kalloc()) == 0) {
@@ -167,6 +349,13 @@ freeproc(struct proc *p)
   p->chan = 0;
   p->killed = 0;
   p->xstate = 0;
+#ifdef SCHED_MLFQ
+  acquire(&mlfq_lock);
+  p->queue_level = 0;
+  p->ticks_used = 0;
+  p->in_queue = 0;
+  release(&mlfq_lock);
+#endif
   p->state = UNUSED;
 }
 
@@ -226,6 +415,14 @@ userinit(void)
   p->cwd = namei("/");
 
   p->state = RUNNABLE;
+#ifdef SCHED_MLFQ
+  // El primer proceso ingresa al final de Q0 con consumo cero
+  acquire(&mlfq_lock);
+  p->queue_level = 0;
+  p->ticks_used = 0;
+  queue_push_back(0, p);
+  release(&mlfq_lock);
+#endif
 
   release(&p->lock);
 }
@@ -299,6 +496,14 @@ kfork(void)
 
   acquire(&np->lock);
   np->state = RUNNABLE;
+#ifdef SCHED_MLFQ
+  // Todo hijo creado con fork ingresa al final de Q0 sin heredar prioridad ni consumo
+  acquire(&mlfq_lock);
+  np->queue_level = 0;
+  np->ticks_used = 0;
+  queue_push_back(0, np);
+  release(&mlfq_lock);
+#endif
   release(&np->lock);
 
   return pid;
@@ -441,6 +646,34 @@ scheduler(void)
     intr_on();
     intr_off();
 
+#ifdef SCHED_MLFQ
+    // Seleccionar siempre el primer proceso de la cola no vacia de mayor prioridad
+    acquire(&mlfq_lock);
+    if (boost_pending)
+      mlfq_apply_boost(0);
+    p = 0;
+    for (int level = 0; level < MLFQ_LEVELS; level++) {
+      p = queue_pop_front(level);
+      if (p != 0)
+        break;
+    }
+    release(&mlfq_lock);
+
+    if (p != 0) {
+      acquire(&p->lock);
+      if (p->state == RUNNABLE) {
+        p->state = RUNNING;
+        c->proc = p;
+        swtch(&c->context, &p->context);
+
+        mycpu()->intena = 0;
+        c->proc = 0;
+      }
+      release(&p->lock);
+    } else {
+      asm volatile("wfi");
+    }
+#else
     int found = 0;
     for (p = proc; p < &proc[NPROC]; p++) {
       acquire(&p->lock);
@@ -466,6 +699,7 @@ scheduler(void)
       // nothing to run; stop running on this core until an interrupt.
       asm volatile("wfi");
     }
+#endif
   }
 }
 
@@ -503,6 +737,12 @@ yield(void)
   struct proc *p = myproc();
   acquire(&p->lock);
   p->state = RUNNABLE;
+#ifdef SCHED_MLFQ
+  // Cesion voluntaria: conserva nivel y consumo acumulado y vuelve al final de su cola
+  acquire(&mlfq_lock);
+  queue_push_back(p->queue_level, p);
+  release(&mlfq_lock);
+#endif
   sched();
   release(&p->lock);
 }
@@ -588,6 +828,12 @@ wakeup(void *chan)
       // go to sleep, also set it back to RUNNING.
       if (p->state == SLEEPING) {
         p->state = RUNNABLE;
+#ifdef SCHED_MLFQ
+        // Al despertar vuelve al final de su misma cola conservando su presupuesto restante
+        acquire(&mlfq_lock);
+        queue_push_back(p->queue_level, p);
+        release(&mlfq_lock);
+#endif
       }
     }
     release(&p->lock);
@@ -612,6 +858,11 @@ kkill(int pid)
       if (p->state == SLEEPING) {
         // Wake process from sleep().
         p->state = RUNNABLE;
+#ifdef SCHED_MLFQ
+        acquire(&mlfq_lock);
+        queue_push_back(p->queue_level, p);
+        release(&mlfq_lock);
+#endif
       }
       release(&p->lock);
       return 0;

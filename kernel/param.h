@@ -12,3 +12,8 @@
 #define FSSIZE      2000              // size of file system in blocks
 #define MAXPATH     128               // maximum file path name
 #define USERSTACK   1                 // user stack pages
+#define MLFQ_LEVELS      3            // numero de colas de prioridad en MLFQ
+#define MLFQ_Q0_QUANTUM  5            // quantum en ticks de CPU para Q0 (alta)
+#define MLFQ_Q1_QUANTUM  10           // quantum en ticks de CPU para Q1 (media)
+#define MLFQ_Q2_QUANTUM  15           // quantum en ticks de CPU para Q2 (baja)
+#define MLFQ_BOOST_TICKS 100          // periodo en ticks del reloj para recuperacion global

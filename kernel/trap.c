@@ -81,9 +81,14 @@ usertrap(void)
   if (killed(p))
     kexit(-1);
 
-  // give up the CPU if this is a timer interrupt.
-  if (which_dev == 2)
+  // En RR cede la CPU en cada tick; en MLFQ actualiza consumo, colas y prioridad
+  if (which_dev == 2) {
+#ifdef SCHED_MLFQ
+    mlfq_timer_tick();
+#else
     yield();
+#endif
+  }
 
   prepare_return();
 
@@ -153,9 +158,15 @@ kerneltrap()
     panic("kerneltrap");
   }
 
-  // give up the CPU if this is a timer interrupt.
-  if (which_dev == 2 && myproc() != 0)
-    yield();
+  // En RR cede la CPU si hay proceso activo; en MLFQ procesa el tick y posibles recuperaciones
+  if (which_dev == 2) {
+#ifdef SCHED_MLFQ
+    mlfq_timer_tick();
+#else
+    if (myproc() != 0)
+      yield();
+#endif
+  }
 
   // the yield() may have caused some traps to occur,
   // so restore trap registers for use by kernelvec.S's sepc instruction.
@@ -169,6 +180,11 @@ clockintr()
   if (cpuid() == 0) {
     acquire(&tickslock);
     ticks++;
+#ifdef SCHED_MLFQ
+    // Solicitar recuperacion global de prioridad cada 100 ticks desde el arranque
+    if (ticks % MLFQ_BOOST_TICKS == 0)
+      mlfq_request_boost();
+#endif
     wakeup(&ticks);
     release(&tickslock);
   }

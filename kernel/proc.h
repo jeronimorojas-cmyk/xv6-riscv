@@ -101,4 +101,7 @@ struct proc {
   struct file *ofile[NOFILE];  // Open files
   struct inode *cwd;           // Current directory
   char name[16];               // Process name (debugging)
+  int queue_level;             // nivel actual de cola en MLFQ (0, 1 o 2)
+  int ticks_used;              // ticks de CPU consumidos en el nivel actual
+  int in_queue;                // indica si el proceso ya esta en una cola de listos
 };

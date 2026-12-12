@@ -15,6 +15,13 @@ main()
     printkinit();
     printk("\n");
     printk("xv6 kernel is booting\n");
+#ifdef SCHED_MLFQ
+    // Mostrar planificador seleccionado y parametros activos durante el arranque
+    printk("scheduler: MLFQ (queues=%d, Q0=%d ticks, Q1=%d ticks, Q2=%d ticks, boost=%d ticks)\n",
+           MLFQ_LEVELS, MLFQ_Q0_QUANTUM, MLFQ_Q1_QUANTUM, MLFQ_Q2_QUANTUM, MLFQ_BOOST_TICKS);
+#else
+    printk("scheduler: RR\n");
+#endif
     printk("\n");
     kinit();            // physical page allocator
     kvminit();          // create kernel page table
