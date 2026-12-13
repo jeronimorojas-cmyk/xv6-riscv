@@ -26,6 +26,59 @@ extern char trampoline[]; // trampoline.S
 // must be acquired before any p->lock.
 struct spinlock wait_lock;
 
+// Lee el tick actual del reloj sin adquirir tickslock para evitar interbloqueos en trazas
+static uint
+current_ticks(void)
+{
+  return *(volatile uint *)&ticks;
+}
+
+// Devuelve el nombre textual de la politica de planificacion activa
+static char *
+sched_policy_name(void)
+{
+#ifdef SCHED_MLFQ
+  return "MLFQ";
+#else
+  return "RR";
+#endif
+}
+
+// Devuelve el nombre de la cola en MLFQ (o NONE si no aplica) y NA cuando se compila con RR
+static char *
+queue_name(int level)
+{
+#ifdef SCHED_MLFQ
+  if (level == 0)
+    return "Q0";
+  if (level == 1)
+    return "Q1";
+  if (level == 2)
+    return "Q2";
+  return "NONE";
+#else
+  (void)level;
+  return "NA";
+#endif
+}
+
+// Imprime un evento detallado de planificacion cuando la opcion TRACE=1 esta activa
+static void
+trace_event(int pid, char *event, char *from_q, char *to_q, int used, char *reason)
+{
+#if TRACE_ENABLED
+  printk("tick=%u policy=%s pid=%d event=%s from=%s to=%s used=%d reason=%s\n",
+         current_ticks(), sched_policy_name(), pid, event, from_q, to_q, used, reason);
+#else
+  (void)pid;
+  (void)event;
+  (void)from_q;
+  (void)to_q;
+  (void)used;
+  (void)reason;
+#endif
+}
+
 #ifdef SCHED_MLFQ
 // Cola circular FIFO para mantener el orden Round Robin dentro de cada nivel
 struct ready_queue {
@@ -104,25 +157,33 @@ mlfq_apply_boost(struct proc *running_proc)
   // Reiniciar consumo de los procesos que ya estaban listos en Q0 conservando su orden
   for (int i = 0; i < q0->count; i++) {
     int idx = (q0->head + i) % NPROC;
-    q0->procs[idx]->queue_level = 0;
-    q0->procs[idx]->ticks_used = 0;
+    struct proc *qp = q0->procs[idx];
+    int old_used = qp->ticks_used;
+    qp->queue_level = 0;
+    qp->ticks_used = 0;
+    trace_event(qp->pid, "BOOST", "Q0", "Q0", old_used, "BOOST");
   }
 
   // Mover en orden los procesos listos de Q1 y Q2 hacia el final de Q0
   for (int level = 1; level < MLFQ_LEVELS; level++) {
     struct proc *p;
     while ((p = queue_pop_front(level)) != 0) {
+      int old_used = p->ticks_used;
       p->queue_level = 0;
       p->ticks_used = 0;
       queue_push_back(0, p);
+      trace_event(p->pid, "BOOST", queue_name(level), "Q0", old_used, "BOOST");
     }
   }
 
   // Ubicar al final de Q0 al proceso que estaba ejecutandose
   if (running_proc != 0) {
+    int old_level = running_proc->queue_level;
+    int old_used = running_proc->ticks_used;
     running_proc->queue_level = 0;
     running_proc->ticks_used = 0;
     queue_push_back(0, running_proc);
+    trace_event(running_proc->pid, "BOOST", queue_name(old_level), "Q0", old_used, "BOOST");
   }
 
   boost_pending = 0;
@@ -162,19 +223,29 @@ mlfq_timer_tick(void)
 
   if (boost_pending) {
     // Si coincide vencimiento de quantum y recuperacion, se aplica la recuperacion sin descender
+    trace_event(p->pid, "CPU_OUT", queue_name(p->queue_level), "Q0", p->ticks_used, "BOOST");
     p->state = RUNNABLE;
     mlfq_apply_boost(p);
     need_sched = 1;
   } else if (p->ticks_used >= queue_quantum[p->queue_level]) {
     // Al agotar el presupuesto del nivel, baja a la siguiente cola (o rota en Q2) con consumo cero
-    if (p->queue_level < MLFQ_LEVELS - 1)
+    int old_level = p->queue_level;
+    int used = p->ticks_used;
+    if (p->queue_level < MLFQ_LEVELS - 1) {
       p->queue_level++;
+      trace_event(p->pid, "CPU_OUT", queue_name(old_level), queue_name(p->queue_level), used, "QUANTUM");
+      trace_event(p->pid, "DEMOTE", queue_name(old_level), queue_name(p->queue_level), used, "QUANTUM");
+    } else {
+      trace_event(p->pid, "CPU_OUT", "Q2", "Q2", used, "QUANTUM");
+      trace_event(p->pid, "ROTATE", "Q2", "Q2", used, "QUANTUM");
+    }
     p->ticks_used = 0;
     p->state = RUNNABLE;
     queue_push_back(p->queue_level, p);
     need_sched = 1;
   } else if (has_higher_priority_ready(p->queue_level)) {
     // Desalojo por prioridad superior: conserva nivel y consumo y queda al frente de su cola
+    trace_event(p->pid, "CPU_OUT", queue_name(p->queue_level), queue_name(p->queue_level), p->ticks_used, "PREEMPT");
     p->state = RUNNABLE;
     queue_push_front(p->queue_level, p);
     need_sched = 1;
@@ -230,6 +301,8 @@ procinit(void)
     p->queue_level = 0;
     p->ticks_used = 0;
     p->in_queue = 0;
+    p->t_creacion = 0;
+    p->t_terminacion = 0;
   }
 }
 
@@ -299,6 +372,9 @@ allocproc(void)
 found:
   p->pid = allocpid();
   p->state = USED;
+  p->ticks_used = 0;
+  p->t_creacion = 0;
+  p->t_terminacion = 0;
 #ifdef SCHED_MLFQ
   acquire(&mlfq_lock);
   p->queue_level = 0;
@@ -349,6 +425,9 @@ freeproc(struct proc *p)
   p->chan = 0;
   p->killed = 0;
   p->xstate = 0;
+  p->ticks_used = 0;
+  p->t_creacion = 0;
+  p->t_terminacion = 0;
 #ifdef SCHED_MLFQ
   acquire(&mlfq_lock);
   p->queue_level = 0;
@@ -414,6 +493,7 @@ userinit(void)
 
   p->cwd = namei("/");
 
+  p->t_creacion = current_ticks();
   p->state = RUNNABLE;
 #ifdef SCHED_MLFQ
   // El primer proceso ingresa al final de Q0 con consumo cero
@@ -423,6 +503,7 @@ userinit(void)
   queue_push_back(0, p);
   release(&mlfq_lock);
 #endif
+  trace_event(p->pid, "CREATE", queue_name(-1), queue_name(0), 0, "INIT");
 
   release(&p->lock);
 }
@@ -495,6 +576,9 @@ kfork(void)
   release(&wait_lock);
 
   acquire(&np->lock);
+  // Registrar el tick en que el hijo queda creado correctamente antes de su primera ejecucion
+  np->t_creacion = current_ticks();
+  np->ticks_used = 0;
   np->state = RUNNABLE;
 #ifdef SCHED_MLFQ
   // Todo hijo creado con fork ingresa al final de Q0 sin heredar prioridad ni consumo
@@ -504,6 +588,7 @@ kfork(void)
   queue_push_back(0, np);
   release(&mlfq_lock);
 #endif
+  trace_event(np->pid, "CREATE", queue_name(-1), queue_name(0), 0, "FORK");
   release(&np->lock);
 
   return pid;
@@ -534,6 +619,17 @@ kexit(int status)
 
   if (p == initproc)
     panic("init exiting");
+
+  // Deshabilitar interrupciones brevemente para registrar salida y resumen en el mismo tick exacto
+  push_off();
+  p->t_terminacion = current_ticks();
+  uint tiempo_sistema = p->t_terminacion - p->t_creacion;
+  trace_event(p->pid, "CPU_OUT", queue_name(p->queue_level), queue_name(-1), p->ticks_used, "EXIT");
+  trace_event(p->pid, "EXIT", queue_name(p->queue_level), queue_name(-1), p->ticks_used, "EXIT");
+  // Imprimir resumen de medicion disponible tanto con TRACE=0 como con TRACE=1
+  printk("metric policy=%s pid=%d name=%s t_creacion=%u t_terminacion=%u tiempo_sistema=%u\n",
+         sched_policy_name(), p->pid, p->name, p->t_creacion, p->t_terminacion, tiempo_sistema);
+  pop_off();
 
   // Close all open files.
   for (int fd = 0; fd < NOFILE; fd++) {
@@ -664,6 +760,7 @@ scheduler(void)
       if (p->state == RUNNABLE) {
         p->state = RUNNING;
         c->proc = p;
+        trace_event(p->pid, "DISPATCH", queue_name(p->queue_level), queue_name(p->queue_level), p->ticks_used, "SCHEDULE");
         swtch(&c->context, &p->context);
 
         mycpu()->intena = 0;
@@ -682,7 +779,9 @@ scheduler(void)
         // to release its lock and then reacquire it
         // before jumping back to us.
         p->state = RUNNING;
+        p->ticks_used = 0;
         c->proc = p;
+        trace_event(p->pid, "DISPATCH", "NA", "NA", 0, "SCHEDULE");
         swtch(&c->context, &p->context);
 
         // Don't re-enable interrupts on release.
@@ -739,9 +838,14 @@ yield(void)
   p->state = RUNNABLE;
 #ifdef SCHED_MLFQ
   // Cesion voluntaria: conserva nivel y consumo acumulado y vuelve al final de su cola
+  trace_event(p->pid, "CPU_OUT", queue_name(p->queue_level), queue_name(p->queue_level), p->ticks_used, "YIELD");
   acquire(&mlfq_lock);
   queue_push_back(p->queue_level, p);
   release(&mlfq_lock);
+#else
+  // En RR registra la salida de CPU al completar su turno de 1 tick
+  trace_event(p->pid, "CPU_OUT", "NA", "NA", p->ticks_used, "QUANTUM");
+  p->ticks_used = 0;
 #endif
   sched();
   release(&p->lock);
@@ -806,6 +910,9 @@ sleep(void)
   acquire(&p->lock);
   if (p->chan != 0) {
     p->state = SLEEPING;
+    // Registrar salida de CPU y bloqueo conservando nivel y consumo acumulado
+    trace_event(p->pid, "CPU_OUT", queue_name(p->queue_level), queue_name(p->queue_level), p->ticks_used, "SLEEP");
+    trace_event(p->pid, "SLEEP", queue_name(p->queue_level), queue_name(p->queue_level), p->ticks_used, "BLOCK");
     sched();
   }
   release(&p->lock);
@@ -834,6 +941,7 @@ wakeup(void *chan)
         queue_push_back(p->queue_level, p);
         release(&mlfq_lock);
 #endif
+        trace_event(p->pid, "WAKEUP", queue_name(p->queue_level), queue_name(p->queue_level), p->ticks_used, "WAKEUP");
       }
     }
     release(&p->lock);
@@ -863,6 +971,7 @@ kkill(int pid)
         queue_push_back(p->queue_level, p);
         release(&mlfq_lock);
 #endif
+        trace_event(p->pid, "WAKEUP", queue_name(p->queue_level), queue_name(p->queue_level), p->ticks_used, "KILL");
       }
       release(&p->lock);
       return 0;

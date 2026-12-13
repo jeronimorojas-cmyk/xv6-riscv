@@ -104,4 +104,6 @@ struct proc {
   int queue_level;             // nivel actual de cola en MLFQ (0, 1 o 2)
   int ticks_used;              // ticks de CPU consumidos en el nivel actual
   int in_queue;                // indica si el proceso ya esta en una cola de listos
+  uint t_creacion;             // tick del reloj cuando el proceso queda creado
+  uint t_terminacion;          // tick del reloj cuando el proceso entra a kexit
 };

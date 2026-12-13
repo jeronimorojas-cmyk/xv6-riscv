@@ -81,11 +81,12 @@ usertrap(void)
   if (killed(p))
     kexit(-1);
 
-  // En RR cede la CPU en cada tick; en MLFQ actualiza consumo, colas y prioridad
+  // En RR contabiliza el tick y cede la CPU; en MLFQ actualiza consumo, colas y prioridad
   if (which_dev == 2) {
 #ifdef SCHED_MLFQ
     mlfq_timer_tick();
 #else
+    p->ticks_used++;
     yield();
 #endif
   }
@@ -158,13 +159,15 @@ kerneltrap()
     panic("kerneltrap");
   }
 
-  // En RR cede la CPU si hay proceso activo; en MLFQ procesa el tick y posibles recuperaciones
+  // En RR contabiliza el tick y cede la CPU si hay proceso activo; en MLFQ procesa el tick
   if (which_dev == 2) {
 #ifdef SCHED_MLFQ
     mlfq_timer_tick();
 #else
-    if (myproc() != 0)
+    if (myproc() != 0) {
+      myproc()->ticks_used++;
       yield();
+    }
 #endif
   }
 

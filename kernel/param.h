@@ -17,3 +17,6 @@
 #define MLFQ_Q1_QUANTUM  10           // quantum en ticks de CPU para Q1 (media)
 #define MLFQ_Q2_QUANTUM  15           // quantum en ticks de CPU para Q2 (baja)
 #define MLFQ_BOOST_TICKS 100          // periodo en ticks del reloj para recuperacion global
+#ifndef TRACE_ENABLED
+#define TRACE_ENABLED    0            // estado por defecto de las trazas detalladas
+#endif

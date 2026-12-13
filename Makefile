@@ -103,6 +103,20 @@ else
 $(error Valor de SCHEDULER no reconocido: '$(SCHEDULER)'. Use SCHEDULER=RR o SCHEDULER=MLFQ)
 endif
 
+# Si no se define TRACE al compilar, usar 0 por defecto (trazas desactivadas)
+ifeq ($(origin TRACE),undefined)
+TRACE := 0
+endif
+
+# Validar el valor de TRACE y pasar la bandera al compilador
+ifeq ($(TRACE),0)
+CFLAGS += -DTRACE_ENABLED=0
+else ifeq ($(TRACE),1)
+CFLAGS += -DTRACE_ENABLED=1
+else
+$(error Valor de TRACE no reconocido: '$(TRACE)'. Use TRACE=0 o TRACE=1)
+endif
+
 LDFLAGS = -z max-page-size=4096
 
 $K/kernel: $(OBJS) $K/kernel.ld
